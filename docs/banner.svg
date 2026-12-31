@@ -30,6 +30,6 @@
 <text x="168" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9d7bff">regression</text>
 <rect x="278" y="236" width="70" height="30" rx="15" fill="#0d141c" stroke="#9d7bff" stroke-width="1.5"/>
 <text x="292" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9d7bff">image</text>
-<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.3.0</text>
+<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.4.0</text>
 </g>
 </svg>
