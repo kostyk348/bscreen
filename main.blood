@@ -1,0 +1,374 @@
+/// bscreen — visual regression runner in Blood: screenshots via blood-browser, pixel diff via pkg/image.
+namespace bscreen
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+bscreen — visual regression runner in Blood (blood-browser screenshots + pkg/image pixel diff)
+
+Usage:
+  bscreen snap URL -o FILE [--width N] [--height N] [--full-page] [--wait-for SEL]
+  bscreen diff A.png B.png [--diff OUT.png] [--tolerance N]
+  bscreen suite FILE.toml [--update] [--report FILE]
+  bscreen doctor
+  bscreen help | --version
+
+Suite (TOML):
+  name = "site"
+  out = "snapshots"
+  [[page]]
+  name = "home"
+  url = "https://example.com"
+  width = 1280
+  height = 720
+  full_page = false
+  wait_for = "h1"
+
+`suite` captures every page to <out>/<name>.png; a missing baseline is written, an existing
+one is compared pixel by pixel. On a mismatch it writes <out>/<name>.diff.png (changed pixels
+in coral on a dimmed baseline), prints the metrics and exits 1.
+
+Options:
+  --server URL     blood-browser page API (default $$BSCREEN_SERVER || http://127.0.0.1:9223)
+  --tolerance N    allowed max channel delta per pixel, 0..255 (default 0)
+  --update         overwrite baselines instead of comparing
+  --report FILE    write a Markdown report (suite)
+"""
+
+struct Opts {
+    cmd: str,
+    pos: Vec<str>,
+    out_file: Option<str>,
+    diff_out: Option<str>,
+    tolerance: u64,
+    width: Option<u64>,
+    height: Option<u64>,
+    full_page: bool,
+    wait_for: Option<str>,
+    server: str,
+    update: bool,
+    report: Option<str>,
+}
+
+fn default_opts(server: str) -> Opts {
+    Opts {
+        cmd: "",
+        pos: Vec.new<str>(),
+        out_file: .None,
+        diff_out: .None,
+        tolerance: 0u64,
+        width: .None,
+        height: .None,
+        full_page: false,
+        wait_for: .None,
+        server: server.clone(),
+        update: false,
+        report: .None,
+    }
+}
+
+fn parse_num(flag: str, value: str) -> Result<u64, Fail> {
+    let parsed: Result<u64, Fail> = try {
+        .Ok(std.num.parse_u64(value)?)
+    } catch {
+        std.Malformed { .. } => .Err(fail_msg("$flag expects a number, got '$value'")),
+        std.Overflow { .. } => .Err(fail_msg("$flag value '$value' is too large")),
+    }
+    parsed
+}
+
+fn parse_args(args: Vec<str>, server: str) -> Result<Opts, Fail> {
+    let o = default_opts(server)
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--server" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--server needs a URL"))
+            }
+            o.server = args[i + 1].clone()
+            i += 2
+        } else if a == "-o" || a == "--out" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("$a needs a file path"))
+            }
+            o.out_file = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--diff" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--diff needs a file path"))
+            }
+            o.diff_out = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--tolerance" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--tolerance needs a number 0..255"))
+            }
+            match parse_num("--tolerance", args[i + 1].clone()) {
+                .Ok(v) => { o.tolerance = v }
+                .Err(e) => { return .Err(e) }
+            }
+            i += 2
+        } else if a == "--width" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--width needs a number"))
+            }
+            match parse_num("--width", args[i + 1].clone()) {
+                .Ok(v) => { o.width = .Some(v) }
+                .Err(e) => { return .Err(e) }
+            }
+            i += 2
+        } else if a == "--height" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--height needs a number"))
+            }
+            match parse_num("--height", args[i + 1].clone()) {
+                .Ok(v) => { o.height = .Some(v) }
+                .Err(e) => { return .Err(e) }
+            }
+            i += 2
+        } else if a == "--wait-for" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--wait-for needs a selector"))
+            }
+            o.wait_for = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--full-page" {
+            o.full_page = true
+            i += 1
+        } else if a == "--update" {
+            o.update = true
+            i += 1
+        } else if a == "--report" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--report needs a file path"))
+            }
+            o.report = .Some(args[i + 1].clone())
+            i += 2
+        } else if o.cmd.is_empty() {
+            o.cmd = a.clone()
+            i += 1
+        } else {
+            o.pos.push(a)
+            i += 1
+        }
+    }
+    .Ok(o)
+}
+
+fn server_from_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BSCREEN_SERVER") {
+        .Some(v) => if v.is_empty() { DEFAULT_SERVER } else { v.trim() },
+        .None => DEFAULT_SERVER,
+    }
+}
+
+fn mkdirs(path: str) -> Result<(), Fail> needs { std.os.Libc } {
+    try {
+        std.os.mkdir_all(path.clone())?
+        .Ok(())
+    } catch {
+        std.os.Errno { .. } => .Err(fail_msg("cannot create directory $path")),
+    }
+}
+
+fn read_text(path: str) -> Result<str, Fail> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot read $path")),
+        std.Malformed { .. } => .Err(fail_msg("$path is not valid UTF-8")),
+    }
+}
+
+fn decode_bytes(bytes: Vec<u8>, what: str) -> Result<image.Image, Fail> {
+    let r: Result<image.Image, Fail> = try {
+        .Ok(image.decode(bytes.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .Err(fail_msg("${what}: cannot decode PNG")),
+    }
+    r
+}
+
+fn shot_request(url: str, width: Option<u64>, height: Option<u64>, full_page: bool, wait_for: Option<str>) -> ShotRequest {
+    ShotRequest {
+        url: url.clone(),
+        width: width,
+        height: height,
+        full_page: if full_page { .Some(true) } else { .None },
+        wait_for: wait_for.clone(),
+        selector: .None,
+        timeout_ms: .None,
+    }
+}
+
+fn cmd_snap(o: Opts) -> Result<(str, u8), Fail> needs { http.Client, std.sys.Fs } {
+    if o.pos.len() == 0u64 {
+        return .Err(fail_msg("snap needs a URL"))
+    }
+    let url: str = o.pos[0].clone()
+    let out_path: str = match o.out_file {
+        .Some(p) => p,
+        .None => return .Err(fail_msg("snap needs -o FILE")),
+    }
+    let req = shot_request(url.clone(), o.width, o.height, o.full_page, o.wait_for.clone())
+    let png: Vec<u8> = capture(o.server.clone(), req)?
+    let n: u64 = save_bytes(out_path.clone(), png)?
+    .Ok(("saved ${out_path} (${n} bytes PNG) from ${url}\n", 0u8))
+}
+
+fn cmd_diff(o: Opts) -> Result<(str, u8), Fail> needs { std.sys.Fs } {
+    if o.pos.len() < 2u64 {
+        return .Err(fail_msg("diff needs two PNG files"))
+    }
+    let a: image.Image = load_png(o.pos[0].clone())?
+    let b: image.Image = load_png(o.pos[1].clone())?
+    let m: DiffMetrics = compare(a.clone(), b.clone(), o.tolerance)?
+    let out = render_metrics("diff".clone(), m.clone())
+    match o.diff_out {
+        .Some(p) => {
+            let img: image.Image = diff_image(a, b, o.tolerance)
+            let n: u64 = save_png(p.clone(), img)?
+            out.push("diff image: ${p} (${n} bytes PNG)\n")
+        }
+        .None => (),
+    }
+    let code: u8 = if m.mismatched == 0u64 { 0u8 } else { 1u8 }
+    .Ok((out, code))
+}
+
+fn cmd_suite(o: Opts) -> Result<(str, u8), Fail> needs { http.Client, std.sys.Fs, std.os.Libc } {
+    if o.pos.len() == 0u64 {
+        return .Err(fail_msg("suite needs a TOML file"))
+    }
+    let text: str = read_text(o.pos[0].clone())?
+    let suite: Suite = parse_suite(text)?
+    mkdirs(suite.out.clone())?
+    let out = "suite ${suite.name}: ${suite.pages.len()} pages, baselines in ${suite.out}/\n"
+    let report = "# bscreen report: ${suite.name}\n\n| page | result | details |\n| --- | --- | --- |\n"
+    let failures: u64 = 0u64
+    let created: u64 = 0u64
+    let passed: u64 = 0u64
+    for page in suite.pages {
+        let baseline: str = std.path.join(suite.out.clone(), "${page.name}.png")
+        let req = shot_request(page.url.clone(), page.width, page.height, page.full_page, page.wait_for.clone())
+        let png: Vec<u8> = capture(o.server.clone(), req)?
+        let fresh: image.Image = decode_bytes(png.clone(), "captured ${page.url}")?
+        let exists: bool = match load_png(baseline.clone()) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if o.update || !exists {
+            let n: u64 = save_bytes(baseline.clone(), png)?
+            let kind: str = if exists { "updated" } else { "new" }
+            out.push("${kind}  ${page.name} -> ${baseline} (${n} bytes PNG, ${fresh.w}x${fresh.h})\n")
+            report.push("| ${page.name} | ${kind} | ${fresh.w}x${fresh.h} |\n")
+            created += 1u64
+        } else {
+            let base: image.Image = load_png(baseline.clone())?
+            let m: DiffMetrics = compare(base.clone(), fresh.clone(), o.tolerance)?
+            if m.mismatched == 0u64 {
+                out.push("ok    ${page.name} (${m.width}x${m.height}, ${m.total} pixels, tolerance ${m.tolerance})\n")
+                report.push("| ${page.name} | ok | ${m.width}x${m.height} |\n")
+                passed += 1u64
+            } else {
+                failures += 1u64
+                let diff_path: str = std.path.join(suite.out.clone(), "${page.name}.diff.png")
+                let img: image.Image = diff_image(base, fresh, o.tolerance)
+                let n: u64 = save_png(diff_path.clone(), img)?
+                let line: str = render_metrics(page.name.clone(), m.clone())
+                out.push("FAIL  ${line}")
+                out.push("      diff image: ${diff_path} (${n} bytes PNG)\n")
+                report.push("| ${page.name} | FAIL | ${m.mismatched}/${m.total} pixels differ (${m.max_delta} max delta), diff: ${diff_path} |\n")
+            }
+        }
+    }
+    out.push("suite ${suite.name}: ${passed} ok, ${created} written, ${failures} failed\n")
+    match o.report {
+        .Some(p) => {
+            let n: u64 = save_bytes(p.clone(), std.bytes.of_str(report.clone()))?
+            out.push("report: ${p} (${n} bytes)\n")
+        }
+        .None => (),
+    }
+    let code: u8 = if failures == 0u64 { 0u8 } else { 1u8 }
+    .Ok((out, code))
+}
+
+fn cmd_doctor(o: Opts) -> Result<(str, u8), Fail> needs { http.Client } {
+    match health(o.server.clone()) {
+        .Ok(body) => .Ok(("blood-browser page API ${o.server} -> OK ${body.trim()}\n", 0u8)),
+        .Err(e) => .Ok(("blood-browser page API ${o.server} -> FAIL ${e.message}\n", 1u8)),
+    }
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        tls.Unaudited,
+    } {
+        let args: Vec<str> = std.os.args()
+        let o: Opts = match parse_args(args, server_from_env()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bscreen: ${e.message}")
+                return 2u8
+            }
+        }
+        if o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h" {
+            return emit(USAGE)
+        }
+        if o.cmd == "--version" || o.cmd == "-V" {
+            return emit("bscreen ${VERSION}\n")
+        }
+        if o.cmd.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let res: Result<(str, u8), Fail> = if o.cmd == "snap" {
+            cmd_snap(o)
+        } else if o.cmd == "diff" {
+            cmd_diff(o)
+        } else if o.cmd == "suite" {
+            cmd_suite(o)
+        } else if o.cmd == "doctor" {
+            cmd_doctor(o)
+        } else {
+            .Err(fail_msg("unknown command '${o.cmd}' (try: bscreen help)"))
+        }
+        match res {
+            .Ok((text, code)) => {
+                let emitted: u8 = emit(text)
+                if emitted != 0u8 {
+                    return emitted
+                }
+                code
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bscreen: ${e.message}")
+                1u8
+            }
+        }
+    }
+}
+
+test "usage text names the commands" {
+    assert std.text.contains(USAGE, "bscreen snap URL")
+    assert std.text.contains(USAGE, "bscreen diff A.png B.png")
+    assert std.text.contains(USAGE, "bscreen suite FILE.toml")
+}

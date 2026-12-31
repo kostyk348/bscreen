@@ -1,0 +1,230 @@
+/// bscreen diff layer: PNG load/save via pkg/image, pixel comparison with tolerance,
+/// an overlay diff image and the metrics renderer.
+namespace bscreen
+
+/// Comparison result of two PNG images.
+pub struct DiffMetrics {
+    pub width: u64,
+    pub height: u64,
+    pub total: u64,
+    pub mismatched: u64,
+    pub max_delta: u64,
+    pub tolerance: u64,
+}
+
+fn map_image_error(e: image.Error, what: str) -> Fail {
+    match e {
+        .Malformed => fail_msg("${what}: malformed image data"),
+        .Unsupported => fail_msg("${what}: unsupported image format"),
+        .PixelLimit { w, h } => fail_msg("${what}: image too large (${w}x${h})"),
+    }
+}
+
+/// Read and decode a PNG (or any pkg/image-supported format) from disk.
+pub fn load_png(path: str) -> Result<image.Image, Fail> needs { std.sys.Fs } {
+    let bytes_r: Result<std.bytes.Bytes, Fail> = try {
+        .Ok(std.sys.Fs.read_regular_bounded(path.clone(), 64u64 * 1024u64 * 1024u64)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot read $path")),
+    }
+    let bytes: std.bytes.Bytes = match bytes_r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let dec: Result<image.Image, Fail> = try {
+        .Ok(image.decode(bytes.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .Err(fail_msg("cannot decode $path")),
+    }
+    dec
+}
+
+/// Encode an image as PNG and write it; returns the byte count.
+pub fn save_png(path: str, img: image.Image) -> Result<u64, Fail> needs { std.sys.Fs } {
+    let enc: Result<Vec<u8>, Fail> = try {
+        .Ok(image.png_encode(img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .Err(fail_msg("cannot encode PNG for $path")),
+    }
+    let bytes: Vec<u8> = match enc {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let n: u64 = bytes.len()
+    let wr: Result<(), Fail> = try {
+        std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+    }
+    match wr {
+        .Ok(_) => .Ok(n),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Write raw bytes (a captured screenshot) to a file; returns the byte count.
+pub fn save_bytes(path: str, bytes: Vec<u8>) -> Result<u64, Fail> needs { std.sys.Fs } {
+    let n: u64 = bytes.len()
+    let wr: Result<(), Fail> = try {
+        std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+    }
+    match wr {
+        .Ok(_) => .Ok(n),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Compare two decoded images pixel by pixel (`tolerance` is the allowed max channel delta, 0..255).
+pub fn compare(a: image.Image, b: image.Image, tolerance: u64) -> Result<DiffMetrics, Fail> {
+    if a.w != b.w || a.h != b.h {
+        return .Err(fail_msg("size mismatch: ${a.w}x${a.h} vs ${b.w}x${b.h}"))
+    }
+    let tol: u8 = if tolerance > 255u64 { 255u8 } else { tolerance.to_u8() }
+    let report_r: Result<image.DiffReport, Fail> = try {
+        .Ok(image.diff(a, b, image.DiffOptions.within(tol))?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .Err(fail_msg("cannot compare images")),
+    }
+    let report: image.DiffReport = match report_r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(DiffMetrics {
+        width: report.w.to_u64(),
+        height: report.h.to_u64(),
+        total: report.total_pixels(),
+        mismatched: report.mismatched,
+        max_delta: report.max_delta.to_u64(),
+        tolerance: tolerance,
+    })
+}
+
+fn abs_diff(a: u8, b: u8) -> u64 {
+    if a >= b {
+        a.to_u64() - b.to_u64()
+    } else {
+        b.to_u64() - a.to_u64()
+    }
+}
+
+/// Overlay image: unchanged pixels as dimmed grayscale of the baseline, changed pixels in hot coral.
+pub fn diff_image(a: image.Image, b: image.Image, tolerance: u64) -> image.Image {
+    let w: u32 = a.w
+    let h: u32 = a.h
+    let n: u64 = w.to_u64() * h.to_u64() * 4u64
+    let px = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < n {
+        let dr: u64 = abs_diff(a.pixels[i], b.pixels[i])
+        let dg: u64 = abs_diff(a.pixels[i + 1u64], b.pixels[i + 1u64])
+        let db: u64 = abs_diff(a.pixels[i + 2u64], b.pixels[i + 2u64])
+        let d: u64 = dr
+        if dg > d {
+            d = dg
+        }
+        if db > d {
+            d = db
+        }
+        if d > tolerance {
+            px.push(255u8)
+            px.push(64u8)
+            px.push(96u8)
+            px.push(255u8)
+        } else {
+            let lum: u64 = (a.pixels[i].to_u64() * 30u64 + a.pixels[i + 1u64].to_u64() * 59u64 + a.pixels[i + 2u64].to_u64() * 11u64) / 100u64
+            let g: u8 = (lum / 3u64 + 20u64).to_u8()
+            px.push(g)
+            px.push(g)
+            px.push(g)
+            px.push(255u8)
+        }
+        i += 4u64
+    }
+    image.Image { w: w, h: h, pixels: px }
+}
+
+/// One-line metrics: `label: WxH, M/T pixels differ (P.PP%), max delta D, tolerance N`.
+pub fn render_metrics(label: str, m: DiffMetrics) -> str {
+    let pct_x100: u64 = if m.total == 0u64 {
+        0u64
+    } else {
+        (m.mismatched * 10_000u64 + m.total / 2u64) / m.total
+    }
+    let whole: u64 = pct_x100 / 100u64
+    let frac: u64 = pct_x100 % 100u64
+    let frac_s: str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${label}: ${m.width}x${m.height}, ${m.mismatched}/${m.total} pixels differ (${whole}.${frac_s}%), max delta ${m.max_delta}, tolerance ${m.tolerance}\n"
+}
+
+fn solid(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let px = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < w.to_u64() * h.to_u64() {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+        i += 1u64
+    }
+    image.Image { w: w, h: h, pixels: px }
+}
+
+test "compare reports identical and changed pixels" {
+    let a = solid(4u32, 3u32, 10u8, 20u8, 30u8)
+    let b = solid(4u32, 3u32, 10u8, 20u8, 30u8)
+    let same: DiffMetrics = compare(a.clone(), b, 0u64)?
+    assert same.total == 12u64
+    assert same.mismatched == 0u64
+    assert same.max_delta == 0u64
+    let c = solid(4u32, 3u32, 10u8, 20u8, 30u8)
+    c.pixels[0] = 200u8
+    let changed: DiffMetrics = compare(a.clone(), c.clone(), 0u64)?
+    assert changed.mismatched == 1u64
+    assert changed.max_delta == 190u64
+    let tolerated: DiffMetrics = compare(a.clone(), c.clone(), 200u64)?
+    assert tolerated.mismatched == 0u64
+    let rendered: str = render_metrics("home".clone(), changed)
+    assert rendered == "home: 4x3, 1/12 pixels differ (8.33%), max delta 190, tolerance 0\n"
+}
+
+test "compare rejects different sizes" {
+    let a = solid(2u32, 2u32, 0u8, 0u8, 0u8)
+    let b = solid(3u32, 2u32, 0u8, 0u8, 0u8)
+    match compare(a, b, 0u64) {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "size mismatch: 2x2 vs 3x2"),
+    }
+}
+
+test "diff_image marks changed pixels coral and dims the rest" {
+    let a = solid(2u32, 2u32, 0u8, 0u8, 0u8)
+    let b = solid(2u32, 2u32, 0u8, 0u8, 0u8)
+    b.pixels[4] = 255u8
+    let d: image.Image = diff_image(a, b, 0u64)
+    assert d.w == 2u32
+    assert d.h == 2u32
+    assert d.pixels.len() == 16u64
+    // pixel 0 unchanged: dim gray
+    assert d.pixels[0] == 20u8
+    assert d.pixels[3] == 255u8
+    // pixel 1 (offset 4) changed: coral
+    assert d.pixels[4] == 255u8
+    assert d.pixels[5] == 64u8
+    assert d.pixels[6] == 96u8
+}
+
+test "PNG round-trips through pkg/image encode and decode" {
+    let a = solid(3u32, 2u32, 120u8, 130u8, 140u8)
+    let png: Vec<u8> = image.png_encode(a.clone())?
+    let back: image.Image = image.decode(png.view_of(), image.Caps.default())?
+    assert back.w == 3u32
+    assert back.h == 2u32
+    assert back.pixels[0] == 120u8
+    assert back.pixels[1] == 130u8
+    assert back.pixels[2] == 140u8
+    assert back.pixels[3] == 255u8
+}

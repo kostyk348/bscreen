@@ -1,0 +1,92 @@
+/// bscreen fetch layer: captures PNG screenshots through blood-browser's HTTP page API
+/// (`POST /v1/screenshot` without `json: true` returns raw PNG bytes).
+namespace bscreen
+
+/// Where blood-browser's page API listens by default (`blood-browser serve --port 9223`).
+pub const DEFAULT_SERVER: str = "http://127.0.0.1:9223"
+
+/// An error message carried in `Result<_, Fail>`.
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+/// Screenshot request body for `/v1/screenshot`.
+@derive(std.Json)
+pub struct ShotRequest {
+    pub url: str,
+    @std.Json(omit_empty: true) pub width: Option<u64>,
+    @std.Json(omit_empty: true) pub height: Option<u64>,
+    @std.Json(omit_empty: true) pub full_page: Option<bool>,
+    @std.Json(omit_empty: true) pub wait_for: Option<str>,
+    @std.Json(omit_empty: true) pub selector: Option<str>,
+    @std.Json(omit_empty: true) pub timeout_ms: Option<u64>,
+}
+
+/// `POST /v1/screenshot` → PNG bytes. JSON error envelopes become a `Fail`.
+pub fn capture(server: str, req: ShotRequest) -> Result<Vec<u8>, Fail> needs { http.Client } {
+    let body: str = std.json.encode(req)
+    let url = "${server}/v1/screenshot"
+    let request = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 120_000u64 })
+        .with_max_response_bytes(64 * 1024 * 1024)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            return .Err(fail_msg("cannot reach blood-browser at $server: ${kind} (is `blood-browser serve --port 9223` running?)"))
+        }
+        http.ClientError.Response { .. } => { return .Err(fail_msg("blood-browser at $server refused the request")) }
+    }
+    let ctype: str = resp.header("content-type") ?? ""
+    if std.text.contains(ctype, "json") {
+        let text: str = resp.text() ?? ""
+        return .Err(fail_msg("blood-browser answered with JSON instead of a PNG: ${error_text(text)}"))
+    }
+    let bytes: [u8] = resp.bytes()
+    if bytes.len() < 8u8 {
+        return .Err(fail_msg("blood-browser returned ${bytes.len()} bytes instead of a PNG"))
+    }
+    .Ok(bytes.to_vec())
+}
+
+/// Pull `error.code`/`error.message` out of a blood-browser JSON envelope (best effort).
+fn error_text(body: str) -> str {
+    try {
+        let c = std.json.Cursor.new(body)
+        let e: Option<std.json.Cursor> = c.opt_field("error")?
+        match e {
+            .Some(ec) => {
+                let code: str = ec.opt_str("code")? ?? "error"
+                let msg: str = ec.opt_str("message")? ?? ""
+                "${code}: ${msg}"
+            }
+            .None => "unexpected JSON response",
+        }
+    } catch {
+        std.json.Bad { .. } => "unexpected JSON response",
+    }
+}
+
+/// `GET /health`.
+pub fn health(server: str) -> Result<str, Fail> needs { http.Client } {
+    let request = http.ClientRequest.get("${server}/health")
+        .with_timeout(http.ClientTimeout { total_ms: 5_000u64 })
+    let resp: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => { return .Err(fail_msg("cannot reach blood-browser at $server: ${kind}")) }
+        http.ClientError.Response { .. } => { return .Err(fail_msg("blood-browser at $server refused the request")) }
+    }
+    .Ok(resp.text() ?? "")
+}
+
+test "ShotRequest encodes only set fields" {
+    let r = ShotRequest { url: "https://example.com".clone(), width: .Some(1280), height: .None, full_page: .Some(true), wait_for: .None, selector: .None, timeout_ms: .None }
+    assert std.json.encode(r) == "{\"url\":\"https://example.com\",\"width\":1280,\"full_page\":true}"
+}

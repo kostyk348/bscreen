@@ -1,0 +1,133 @@
+/// bscreen suite model: TOML suite files (`[[page]]` entries) parsed with pkg/toml.
+namespace bscreen
+
+/// One page of a visual regression suite.
+pub struct Page {
+    pub name: str,
+    pub url: str,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub full_page: bool,
+    pub wait_for: Option<str>,
+}
+
+/// A parsed suite file.
+pub struct Suite {
+    pub name: str,
+    pub out: str,
+    pub pages: Vec<Page>,
+}
+
+fn to_u64(x: i64) -> u64 {
+    if x < 0i64 {
+        0u64
+    } else {
+        x.to_u64()
+    }
+}
+
+/// Parse a suite TOML text into a `Suite`.
+pub fn parse_suite(text: str) -> Result<Suite, Fail> {
+    let doc_r: Result<toml.Value, Fail> = try {
+        .Ok(toml.parse(text)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => .Err(fail_msg("suite TOML error at ${line}:${col}: ${msg}")),
+    }
+    let doc: toml.Value = match doc_r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let name: str = doc.get_str("name") ?? ""
+    if name.is_empty() {
+        return .Err(fail_msg("suite needs a name"))
+    }
+    let out: str = doc.get_str("out") ?? "snapshots"
+    let pages = Vec.new<Page>()
+    match doc.get_array("page") {
+        .Some(items) => {
+            let idx: u64 = 0u64
+            for item in items {
+                let pname: str = item.get_str("name") ?? ""
+                let url: str = item.get_str("url") ?? ""
+                if pname.is_empty() {
+                    return .Err(fail_msg("page ${idx} needs a name"))
+                }
+                if url.is_empty() {
+                    return .Err(fail_msg("page '${pname}' needs a url"))
+                }
+                let dup: bool = false
+                for prev in pages {
+                    if prev.name == pname {
+                        dup = true
+                    }
+                }
+                if dup {
+                    return .Err(fail_msg("duplicate page name '${pname}'"))
+                }
+                pages.push(Page {
+                    name: pname,
+                    url: url,
+                    width: item.get_int("width").map({ move v => to_u64(v) }),
+                    height: item.get_int("height").map({ move v => to_u64(v) }),
+                    full_page: item.get_bool("full_page") ?? false,
+                    wait_for: item.get_str("wait_for"),
+                })
+                idx += 1u64
+            }
+        }
+        .None => (),
+    }
+    if pages.len() == 0u64 {
+        return .Err(fail_msg("suite '$name' has no [[page]] entries"))
+    }
+    .Ok(Suite { name: name, out: out, pages: pages })
+}
+
+test "parse_suite reads pages with options" {
+    let text = """
+name = "site"
+out = "baselines"
+
+[[page]]
+name = "home"
+url = "https://example.com"
+width = 1280
+height = 720
+full_page = true
+wait_for = "h1"
+
+[[page]]
+name = "docs"
+url = "https://example.com/docs"
+"""
+    let s: Suite = parse_suite(text)?
+    assert s.name == "site"
+    assert s.out == "baselines"
+    assert s.pages.len() == 2u64
+    assert s.pages[0].name == "home"
+    assert s.pages[0].width == .Some(1280)
+    assert s.pages[0].height == .Some(720)
+    assert s.pages[0].full_page
+    assert s.pages[0].wait_for == .Some("h1")
+    assert s.pages[1].width == .None
+    assert !s.pages[1].full_page
+}
+
+test "parse_suite rejects broken suites" {
+    match parse_suite("name = \"x\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "no [[page]]"),
+    }
+    match parse_suite("[[page]]\nname = \"a\"\nurl = \"https://a/\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "needs a name"),
+    }
+    match parse_suite("name = \"x\"\n[[page]]\nname = \"a\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "needs a url"),
+    }
+    match parse_suite("name = \"x\"\n[[page]]\nname = \"a\"\nurl = \"u\"\n[[page]]\nname = \"a\"\nurl = \"v\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "duplicate page name 'a'"),
+    }
+}
