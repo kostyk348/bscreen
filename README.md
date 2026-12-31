@@ -10,6 +10,12 @@
 
 `bscreen` captures pages as PNG, compares them pixel by pixel against baselines, writes an overlay diff image (changed pixels in hot coral on a dimmed baseline) and a Markdown report. One native binary (Blood 0.0.28), zero Python.
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="bscreen terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="bscreen pipeline" width="100%"></p>
+
 ## Build and run
 
 ```sh
