@@ -1,3 +1,9 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="bscreen icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="bscreen" width="100%"></p>
+
+<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="pkg/image"></p>
+
 # bscreen
 
 **Visual regression runner in Blood: screenshots through [blood-browser](https://github.com/context-dot-dev/blood-browser), pixel diff through `pkg/image`.**

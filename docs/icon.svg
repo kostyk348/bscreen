@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="96" height="96" role="img" aria-label="bscreen">
+<title>bscreen</title>
+<rect width="64" height="64" rx="14" fill="#070b10"/>
+<rect x="1.5" y="1.5" width="61" height="61" rx="13" fill="none" stroke="#1c2a38" stroke-width="3"/>
+<g fill="none" stroke="#9d7bff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="8" width="52" height="38" rx="5"/><path d="M6 24 L58 24 M6 32 L58 32" opacity="0.45"/><path d="M24 56 L40 56 M32 46 L32 56"/></g><rect x="38" y="14" width="10" height="6" rx="1" fill="#ff5f6d"/>
+</svg>
